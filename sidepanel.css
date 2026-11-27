@@ -322,7 +322,31 @@ kbd {
 .answer-how {
   font-size: 12px;
   color: var(--text-muted);
-  white-space: pre-wrap;
+}
+
+.answer-details-body p {
+  margin: 0 0 6px;
+}
+
+.answer-details-body ul {
+  margin: 0 0 6px;
+  padding-left: 18px;
+}
+
+.answer-details-body li {
+  margin-bottom: 3px;
+}
+
+.answer-details-body strong {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.answer-details-body code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--border);
+  font-size: 11px;
 }
 
 .answer-details {
@@ -430,4 +454,21 @@ footer {
   opacity: 0.6;
   padding-top: 4px;
   margin-top: auto;
+}
+
+.answer-corrected-note {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.answer-ai-was {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
 }

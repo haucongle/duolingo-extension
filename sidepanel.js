@@ -4,6 +4,7 @@ const settingsBtn = $("#settingsBtn");
 const settingsPanel = $("#settingsPanel");
 const mainPanel = $("#mainPanel");
 const providerSelect = $("#providerSelect");
+const STEP_DELAY = 3000; // ms pause before auto-solving the next question
 const apiKeyInput = $("#apiKeyInput");
 const apiKeyLabel = $("#apiKeyLabel");
 const footerText = $("#footerText");
@@ -27,14 +28,25 @@ const PROVIDERS = {
   openai: {
     label: "OpenAI API Key",
     placeholder: "sk-...",
-    footer: "Powered by GPT-5.4 Vision",
-    keyName: "openaiKey"
+    keyName: "openaiKey",
+    defaultModel: "gpt-6-luna",
+    models: [
+      { id: "gpt-6-luna", label: "GPT-6 Luna — cheapest, newest" },
+      { id: "gpt-5.4-nano", label: "GPT-5.4 nano" },
+      { id: "gpt-5.4-mini", label: "GPT-5.4 mini" },
+      { id: "gpt-5.4", label: "GPT-5.4 — most accurate" }
+    ]
   },
   anthropic: {
     label: "Anthropic API Key",
     placeholder: "sk-ant-...",
-    footer: "Powered by Claude Vision",
-    keyName: "anthropicKey"
+    keyName: "anthropicKey",
+    defaultModel: "claude-haiku-5-5",
+    models: [
+      { id: "claude-haiku-5-5", label: "Claude Haiku 5.5 — cheapest" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5 — balanced" },
+      { id: "claude-opus-5-5", label: "Claude Opus 5.5 — most accurate" }
+    ]
   }
 };
 
@@ -42,6 +54,15 @@ let provider = "openai";
 
 function providerConfig() {
   return PROVIDERS[provider] || PROVIDERS.openai;
+}
+
+function activeModel() {
+  return providerConfig().defaultModel;
+}
+
+function updateFooter() {
+  const m = providerConfig().models.find((x) => x.id === activeModel());
+  footerText.textContent = `Powered by ${m ? m.label.split(" — ")[0] : activeModel()} Vision`;
 }
 
 async function getActiveKey() {
@@ -54,7 +75,7 @@ async function applyProviderUI() {
   const cfg = providerConfig();
   providerSelect.value = provider;
   apiKeyLabel.textContent = cfg.label;
-  footerText.textContent = cfg.footer;
+  updateFooter();
   const savedKey = await getActiveKey();
   hasApiKey = !!savedKey;
   apiKeyInput.value = "";
@@ -117,7 +138,18 @@ autoSolveToggle.addEventListener("change", () => {
   chrome.storage.local.set({ autoSolve: autoSolveToggle.checked });
 });
 
+const autoClickToggle = $("#autoClickToggle");
+
+chrome.storage.local.get("autoClick", ({ autoClick }) => {
+  autoClickToggle.checked = !!autoClick;
+});
+
+autoClickToggle.addEventListener("change", () => {
+  chrome.storage.local.set({ autoClick: autoClickToggle.checked });
+});
+
 let solving = false;
+let solveTimer = null;
 
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.exerciseChanged?.newValue) {
@@ -126,9 +158,23 @@ chrome.storage.onChanged.addListener((changes) => {
     errorEl.classList.add("hidden");
     answerText.innerHTML = "";
 
-    if (autoSolveToggle.checked && !solving && !solveBtn.disabled) {
-      solveBtn.click();
+    if (autoSolveToggle.checked) {
+      clearTimeout(solveTimer); // only the latest exercise should trigger a solve
+      solveTimer = setTimeout(() => {
+        if (autoSolveToggle.checked && !solving && !solveBtn.disabled) solveBtn.click();
+      }, STEP_DELAY);
     }
+  }
+
+  if (changes.knownAnswer?.newValue) {
+    chrome.storage.local.remove("knownAnswer");
+    lastAiAnswer = "";
+    showCorrectedAnswer(changes.knownAnswer.newValue.text, "Known answer — from your earlier attempt");
+  }
+
+  if (changes.correctedAnswer?.newValue) {
+    chrome.storage.local.remove("correctedAnswer");
+    showCorrectedAnswer(changes.correctedAnswer.newValue.text);
   }
 
   if (changes.pendingSolve?.newValue) {
@@ -158,15 +204,17 @@ providerSelect.addEventListener("change", async () => {
 
 saveKeyBtn.addEventListener("click", async () => {
   const key = apiKeyInput.value.trim();
-  if (!key) {
+
+  // Leaving the key box empty keeps the saved key, so other settings can be changed alone.
+  if (!key && !hasApiKey) {
     keyStatus.textContent = "Please enter a valid key.";
     keyStatus.style.color = "var(--danger)";
     return;
   }
 
-  await chrome.storage.local.set({ [providerConfig().keyName]: key });
+  if (key) await chrome.storage.local.set({ [providerConfig().keyName]: key });
   hasApiKey = true;
-  keyStatus.textContent = "Key saved successfully!";
+  keyStatus.textContent = "Saved!";
   keyStatus.style.color = "var(--green)";
   noApiKey.classList.add("hidden");
   solveBtn.disabled = !isOnDuolingo;
@@ -186,15 +234,23 @@ solveBtn.addEventListener("click", async () => {
   result.classList.add("hidden");
   errorEl.classList.add("hidden");
   loading.classList.remove("hidden");
+  chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+    if (tab?.id) chrome.tabs.sendMessage(tab.id, { action: "clearTags" }).catch(() => {});
+  });
 
   try {
     const loadingText = $("#loadingText");
     loadingText.textContent = "Capturing screenshot...";
     const screenshot = await captureTab();
     loadingText.textContent = "Analyzing exercise...";
-    const answer = await solveWithAI(screenshot);
+    const page = await getPageTiles();
+    const answer = await solveWithAI(screenshot, buildUserPrompt(page.tiles, page.choices));
     renderAnswer(answer);
+    lastAiAnswer = parseAnswer(answer).answer;
     result.classList.remove("hidden");
+    loading.classList.add("hidden");
+    // Wait for the page to finish clicking, so a second solve can't overlap it.
+    await tagPageTiles(parseAnswer(answer).answer);
   } catch (err) {
     errorText.textContent = err.message;
     errorEl.classList.remove("hidden");
@@ -212,6 +268,60 @@ copyBtn.addEventListener("click", () => {
   setTimeout(() => { copyBtn.title = "Copy"; }, 1500);
 });
 
+// Minimal, safe markdown renderer (bold, italic, code, bullet lists). Builds DOM nodes
+// directly, so model output is never interpreted as HTML.
+function renderInline(text, parent) {
+  const re = /(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*\s][^*]*\*)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    let el;
+    if (tok.startsWith("**") || tok.startsWith("__")) {
+      el = document.createElement("strong");
+      el.textContent = tok.slice(2, -2);
+    } else if (tok.startsWith("`")) {
+      el = document.createElement("code");
+      el.textContent = tok.slice(1, -1);
+    } else {
+      el = document.createElement("em");
+      el.textContent = tok.slice(1, -1);
+    }
+    parent.appendChild(el);
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  let list = null;
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) {
+      list = null;
+      continue;
+    }
+    const bullet = /^[-*•]\s+(.*)$/.exec(t);
+    if (bullet) {
+      if (!list) {
+        list = document.createElement("ul");
+        frag.appendChild(list);
+      }
+      const li = document.createElement("li");
+      renderInline(bullet[1], li);
+      list.appendChild(li);
+    } else {
+      list = null;
+      const para = document.createElement("p");
+      renderInline(t, para);
+      frag.appendChild(para);
+    }
+  }
+  return frag;
+}
+
 function renderAnswer(raw) {
   answerText.innerHTML = "";
 
@@ -225,16 +335,17 @@ function renderAnswer(raw) {
     answerText.appendChild(ansEl);
   }
 
-  const rest = [parsed.type, parsed.howToInput, parsed.details].filter(Boolean).join("\n\n");
+  const rest = parsed.explanation;
   if (rest) {
     const details = document.createElement("details");
     details.className = "answer-details";
+    details.open = true;
     const summary = document.createElement("summary");
     summary.textContent = "More";
     details.appendChild(summary);
     const body = document.createElement("div");
     body.className = "answer-details-body";
-    body.textContent = rest;
+    body.appendChild(renderMarkdown(rest));
     details.appendChild(body);
     answerText.appendChild(details);
   }
@@ -244,8 +355,50 @@ function renderAnswer(raw) {
   }
 }
 
+let lastAiAnswer = "";
+
+function showCorrectedAnswer(text, noteText = "Updated — correct answer from Duolingo") {
+  if (!text) return;
+  errorEl.classList.add("hidden");
+  answerText.innerHTML = "";
+
+  const note = document.createElement("div");
+  note.className = "answer-corrected-note";
+  note.textContent = noteText;
+  answerText.appendChild(note);
+
+  const ansEl = document.createElement("div");
+  ansEl.id = "shortAnswer";
+  ansEl.className = "answer-short";
+  ansEl.textContent = text;
+  answerText.appendChild(ansEl);
+
+  if (lastAiAnswer && lastAiAnswer.trim() !== text.trim()) {
+    const was = document.createElement("div");
+    was.className = "answer-ai-was";
+    was.textContent = `AI answered: ${lastAiAnswer}`;
+    answerText.appendChild(was);
+  }
+
+  result.classList.remove("hidden");
+}
+
+async function tagPageTiles(answer) {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id) {
+      await Promise.race([
+        chrome.tabs.sendMessage(tab.id, { action: "tagTiles", answer }),
+        new Promise((resolve) => setTimeout(resolve, 60000)) // never stay locked forever
+      ]);
+    }
+  } catch (_) {
+    // Content script not available; tags are a convenience only.
+  }
+}
+
 function parseAnswer(text) {
-  const result = { type: "", answer: "", howToInput: "", details: "" };
+  const result = { type: "", answer: "", howToInput: "", details: "", explanation: "" };
   const lines = text.split("\n");
   const sections = [];
   let currentSection = null;
@@ -263,9 +416,14 @@ function parseAnswer(text) {
       currentSection = "how";
       const val = trimmed.replace(/^🎯\s*HOW TO INPUT:\s*/i, "").trim();
       if (val) result.howToInput = val;
-    } else if (/^(📋|💡)/.test(trimmed)) {
-      currentSection = "details";
-      sections.push(trimmed);
+    } else if (/^💡/.test(trimmed)) {
+      currentSection = "explanation";
+      const val = trimmed.replace(/^💡\s*EXPLANATION:?\s*/i, "").trim();
+      if (val) result.explanation = val;
+    } else if (/^📋/.test(trimmed)) {
+      currentSection = "acceptable"; // alternative answers: intentionally not shown
+    } else if (currentSection === "explanation" && trimmed) {
+      result.explanation += (result.explanation ? "\n" : "") + trimmed;
     } else if (trimmed) {
       if (currentSection === "answer" && !result.answer) {
         result.answer = trimmed;
@@ -278,7 +436,20 @@ function parseAnswer(text) {
     }
   }
 
+  // Some models skip the template and reply with just the answer: use the first line.
+  if (!result.answer) {
+    const first = lines.map((l) => l.trim()).find((l) => l && !/^(📝|✅|📋|💡|🎯)/.test(l));
+    if (first) {
+      result.answer = first;
+      const at = sections.indexOf(first);
+      if (at !== -1) sections.splice(at, 1);
+    }
+  }
+
   result.details = sections.join("\n");
+  // The model sometimes wraps the answer in markdown (**bold**, `code`); show it plain.
+  result.answer = result.answer.replace(/\*\*|__|`/g, "").trim();
+  result.explanation = result.explanation.trim();
   return result;
 }
 
@@ -364,88 +535,129 @@ For typing exercises: give the exact text to type.
 
 Be thorough and precise. The user needs to get this 100% correct.`;
 
-async function solveWithAI(screenshotDataUrl) {
+// Word-bank tile texts read straight from the page DOM (authoritative).
+async function getPageTiles() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) return { tiles: [], choices: [] };
+    const res = await chrome.tabs.sendMessage(tab.id, { action: "getTiles" });
+    return { tiles: res?.tiles || [], choices: res?.choices || [] };
+  } catch (_) {
+    return { tiles: [], choices: [] };
+  }
+}
+
+function buildUserPrompt(tiles, choices) {
+  if (choices && choices.length >= 2) {
+    return `${USER_PROMPT}
+
+MULTIPLE-CHOICE OPTIONS (read directly from the page, exact text):
+${JSON.stringify(choices)}
+
+Rules for this exercise:
+- Pick EXACTLY ONE option, unless the on-screen instruction explicitly says to select all/multiple correct answers.
+- Answer with that single option's text only, copied exactly from the list. Do NOT combine options and do NOT list several.`;
+  }
+  if (!tiles || tiles.length < 2) return USER_PROMPT;
+  return `${USER_PROMPT}
+
+AUTHORITATIVE WORD BANK (read directly from the page, exact spelling and capitalization):
+${JSON.stringify(tiles)}
+
+Rules for this exercise:
+- Use ONLY tiles from this list, spelled exactly as given. NEVER add a word that is not in the list, even if the sentence would sound more natural with it.
+- Each tile is used at most once (a word listed twice may be used twice). Some tiles may be unused distractors.
+- Translate the WHOLE source sentence faithfully before choosing tiles. Do not drop any meaning: hedges and adverbs ("probably", "maybe", "really", "just", "also") need their tile too if one exists in the list.
+- Answer with the chosen tiles in order, comma-separated.`;
+}
+
+async function solveWithAI(screenshotDataUrl, userPrompt = USER_PROMPT) {
   const apiKey = await getActiveKey();
   if (!apiKey) throw new Error("API key not set. Open settings to configure.");
 
   return provider === "anthropic"
-    ? solveWithAnthropic(apiKey, screenshotDataUrl)
-    : solveWithOpenAI(apiKey, screenshotDataUrl);
+    ? solveWithAnthropic(apiKey, screenshotDataUrl, userPrompt)
+    : solveWithOpenAI(apiKey, screenshotDataUrl, userPrompt);
 }
 
-async function solveWithOpenAI(apiKey, screenshotDataUrl) {
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model: "gpt-5.4",
-      messages: [
-        {
-          role: "system",
-          content: SYSTEM_PROMPT
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: USER_PROMPT },
-            { type: "image_url", image_url: { url: screenshotDataUrl, detail: "high" } }
-          ]
-        }
-      ],
-      max_completion_tokens: 128000
-    })
-  });
+// Sends the request; if the API rejects an optional tuning parameter (e.g. a model
+// that doesn't accept it), retries once without it so the solve still works.
+async function postWithOptionalParam(url, headers, body, optionalKey) {
+  const send = (b) => fetch(url, { method: "POST", headers, body: JSON.stringify(b) });
+  let response = await send(body);
+
+  if (response.status === 400 && optionalKey in body) {
+    const err = await response.clone().json().catch(() => ({}));
+    if (/effort|reasoning|output_config/i.test(err.error?.message || "")) {
+      const { [optionalKey]: _drop, ...rest } = body;
+      response = await send(rest);
+    }
+  }
 
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
     throw new Error(err.error?.message || `API error: ${response.status}`);
   }
+  return response.json();
+}
 
-  const data = await response.json();
+async function solveWithOpenAI(apiKey, screenshotDataUrl, userPrompt) {
+  const data = await postWithOptionalParam(
+    "https://api.openai.com/v1/chat/completions",
+    { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
+    {
+      model: activeModel(),
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: userPrompt },
+            { type: "image_url", image_url: { url: screenshotDataUrl, detail: "high" } }
+          ]
+        }
+      ],
+      // Low reasoning keeps cost/latency down; these exercises don't need deep thinking.
+      reasoning_effort: "low",
+      max_completion_tokens: 16000
+    },
+    "reasoning_effort"
+  );
   return data.choices?.[0]?.message?.content || "No response from AI.";
 }
 
-async function solveWithAnthropic(apiKey, screenshotDataUrl) {
+async function solveWithAnthropic(apiKey, screenshotDataUrl, userPrompt) {
   const match = /^data:(image\/\w+);base64,(.*)$/.exec(screenshotDataUrl);
   const mediaType = match ? match[1] : "image/png";
   const base64Data = match ? match[2] : screenshotDataUrl.replace(/^data:[^,]*,/, "");
 
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
+  const data = await postWithOptionalParam(
+    "https://api.anthropic.com/v1/messages",
+    {
       "Content-Type": "application/json",
       "x-api-key": apiKey,
       "anthropic-version": "2023-06-01",
       "anthropic-dangerous-direct-browser-access": "true"
     },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-5",
-      max_tokens: 4096,
+    {
+      model: activeModel(),
+      // Thinking tokens count toward max_tokens, so leave generous headroom.
+      max_tokens: 8000,
+      output_config: { effort: "low" },
       system: SYSTEM_PROMPT,
       messages: [
         {
           role: "user",
           content: [
-            { type: "text", text: USER_PROMPT },
-            {
-              type: "image",
-              source: { type: "base64", media_type: mediaType, data: base64Data }
-            }
+            { type: "text", text: userPrompt },
+            { type: "image", source: { type: "base64", media_type: mediaType, data: base64Data } }
           ]
         }
       ]
-    })
-  });
+    },
+    "output_config"
+  );
 
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error(err.error?.message || `API error: ${response.status}`);
-  }
-
-  const data = await response.json();
   const text = (data.content || [])
     .filter((block) => block.type === "text")
     .map((block) => block.text)

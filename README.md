@@ -5,9 +5,12 @@ A Chrome extension that captures Duolingo exercises and uses AI vision (OpenAI o
 ## Features
 
 - **Side Panel UI** — Opens in Chrome's sidebar, stays visible while you learn
-- **AI-Powered Solving** — Choose between OpenAI GPT-5.4 Vision or Anthropic Claude Vision to analyze and solve exercises
+- **AI-Powered Solving** — Choose OpenAI (GPT-6 Luna) or Anthropic (Claude Haiku 5.5) in settings
 - **Auto-Solve** — Toggle on to automatically solve each new exercise after you click Continue
 - **Clean Answer Display** — Shows only the correct answer; exercise type, explanation, and details collapsed under "More"
+- **Numbered Tile Tags** — For word-bank exercises, numbered badges (1, 2, 3…) appear on the tiles so you know exactly what to click, in order. Duplicate words get separate numbers
+- **Auto-Click Answer** — Optional toggle that taps the word-bank tiles in order, selects the right multiple-choice option, or types the translation into the text box, presses **Check**, and moves on with **Continue**
+- **Wrong-Answer Correction** — If you get one wrong, the side panel updates to Duolingo's own correct answer, and when that same question comes back for a retry the extension reuses it (no AI call, so it can't repeat the mistake)
 - **Multiple Exercise Types** — Translation, matching, fill-in-the-blank, listening, word bank, select meaning, stories, and more
 - **Keyboard Shortcut** — Press `Alt+S` to open the side panel and solve instantly
 - **In-Page Overlay** — Answers also appear directly on the Duolingo page via `Alt+S`
@@ -28,9 +31,9 @@ A Chrome extension that captures Duolingo exercises and uses AI vision (OpenAI o
 2. Click the settings gear icon
 3. Choose your **AI Provider** (OpenAI or Anthropic)
 4. Enter the matching API key:
-   - [OpenAI API key](https://platform.openai.com/api-keys) — needs access to the `gpt-5.4` model
-   - [Anthropic API key](https://console.anthropic.com/settings/keys) — uses the `claude-sonnet-4-5` model
-5. Click **Save Key**
+   - [OpenAI API key](https://platform.openai.com/api-keys) — needs access to the selected model (default `gpt-6-luna`)
+   - [Anthropic API key](https://console.anthropic.com/settings/keys)
+5. Click **Save** (leave the key box empty to keep your saved key when you only change other settings)
 
 > Keys for each provider are stored separately, so you can switch providers without re-entering them.
 
@@ -50,13 +53,27 @@ A Chrome extension that captures Duolingo exercises and uses AI vision (OpenAI o
 3. Answer and click **Continue** — the next exercise solves automatically
 4. Repeat: answer, continue, auto-solve, answer, continue...
 
+### Numbered Tags & Auto-Click
+
+- After solving a word-bank exercise, green numbered badges appear on the tiles. Click them in order; a badge disappears once its tile is tapped
+- Toggle on **Auto-click & submit answer** to have the extension tap the tiles (or pick the multiple-choice option / type into the text box), press **Check** automatically, then press **Continue**. After a wrong answer it waits a bit longer so the correction shows in the side panel. The pause between steps is 3 seconds. Turn it off if you want to review the answer before submitting
+- Screens without a question are skipped automatically by pressing **Continue**; on the lesson-summary screen it presses **Practice again** instead, when that button is offered
+- Speaking exercises are skipped by pressing **Can't speak now**, then **Continue** on the yellow banner (no AI call is made for them)
+- Select-all and matching exercises are not auto-clicked
+
+### Wrong Answers
+
+When Duolingo shows the red "correct answer" banner, the side panel replaces the AI answer with Duolingo's own answer, marked "Updated".
+
 ## How It Works
 
 1. Attaches Chrome Debugger (CDP) to capture a screenshot of the active tab
 2. Sends the screenshot to your selected AI vision API (OpenAI or Anthropic)
 3. AI identifies the exercise type and determines the correct answer
 4. Displays only the answer in the side panel (details available under "More")
-5. Content script detects when you click Continue and a new exercise loads, triggering auto-solve
+5. Content script tags (and optionally taps) the matching word-bank tiles
+6. Content script detects when a new exercise loads by fingerprinting the question, triggering auto-solve
+7. On a wrong answer, it reads the correct answer from Duolingo's feedback banner
 
 ## Tech Stack
 
